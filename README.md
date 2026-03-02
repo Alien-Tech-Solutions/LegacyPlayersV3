@@ -30,14 +30,96 @@ of raids, characters and PvP as well as to provide useful tools.
 * Any changes that improve existing code must be fed back into the main repo and shared with everyone
 
 ## Deployment
+
+### Docker (Linux)
 1. Install **docker** and **docker-compose**
 2. run `docker-compose up -d`
 3. Website is now available under port 80
 4. For integration into your custom environment, changes must be made to the environment
 
+### Windows Server (no Docker)
+Run all components natively on Windows Server without Docker.
+
+#### Prerequisites
+Install the following tools and make sure each is on `PATH`:
+
+| Tool | Download |
+|------|----------|
+| **MariaDB** (≥ 10.7) | https://mariadb.org/download/ – enable "Add to PATH" during install |
+| **Rust** (via rustup) | https://rustup.rs/ |
+| **Node.js** (LTS) | https://nodejs.org/ |
+| **Nginx for Windows** | https://nginx.org/en/download.html – extract to `C:\nginx` |
+
+> **PowerShell execution policy**: the setup scripts require running PowerShell scripts.
+> Run once as Administrator:
+> ```powershell
+> Set-ExecutionPolicy RemoteSigned -Scope LocalMachine
+> ```
+
+#### One-time setup
+Open PowerShell in the repository root and run:
+
+```powershell
+.\windows-setup.ps1
+```
+
+This will:
+1. Validate all prerequisites
+2. Install the Rust nightly toolchain
+3. Create the database and apply all SQL patches (no `gunzip` needed — pure .NET)
+4. Build the Rust backend (`cargo build --release`)
+5. Build the Angular webclient (`ng build --prod`)
+6. Write `C:\nginx\conf\nginx.conf` with the correct paths
+7. Create the `.env` configuration file for the backend
+
+Optional parameters:
+
+```powershell
+# Custom MariaDB password and nginx location
+.\windows-setup.ps1 -MariaDBRootPassword "S3cur3!" -NginxPath "D:\tools\nginx"
+
+# Skip backend rebuild when only the webclient changed
+.\windows-setup.ps1 -SkipBackendBuild
+
+# Skip webclient rebuild when only the backend changed
+.\windows-setup.ps1 -SkipWebclientBuild
+```
+
+#### Start services
+```powershell
+.\windows-start.ps1
+```
+
+This starts MariaDB (as a Windows service), the backend, and Nginx, then
+waits. Press **Ctrl+C** to stop everything cleanly.
+
+```powershell
+# Custom nginx location or service name
+.\windows-start.ps1 -NginxPath "D:\tools\nginx" -MariaDBServiceName "MySQL"
+```
+
+#### Applying new database patches
+When new SQL patches are added, run `Database\merger.ps1` to apply only
+the patches that have not been applied yet:
+
+```powershell
+.\Database\merger.ps1
+# or with custom credentials:
+.\Database\merger.ps1 -Password "S3cur3!" -Database "main"
+```
+
+#### Webclient-only rebuild
+```powershell
+cd Webclient
+npm run build:windows-server
+```
+
+This runs `prepare.ps1` → `ng build --prod` → `minifyHtml.ps1` →
+`inlineGlobalStyles.ps1` entirely in PowerShell — no bash required.
+
 ## Performance
-* A big bottleneck is the database container currently. You should tune the configurations of the database. See the deployment folder for a comparable configuration that was used on the official site.
-* The backend may be resource starved depending on your docker configuration. It eats lots of RAM :)
+* A big bottleneck is the database. You should tune the configurations of the database. See the deployment folder for a comparable configuration that was used on the official site.
+* The backend eats lots of RAM — allocate at least 2 GB for it.
 
 ## Existing Bugs
 There are a lot of existing bugs. Many raids are not parsed correctly in all cases. 
