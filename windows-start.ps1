@@ -1,155 +1,218 @@
 <#
 .SYNOPSIS
-    LegacyPlayers V3 - Windows Server Start Script (no Docker required)
+    LegacyPlayers V3 – Windows Server Start Script (no Docker required).
 
 .DESCRIPTION
-    Starts all LegacyPlayers V3 services on Windows Server without Docker:
-      - MariaDB (assumes it is already installed as a Windows service)
-      - Rust backend  (Backend\target\release\backend.exe)
-      - Nginx         (serves static webclient files and proxies API)
+    Starts (or verifies) each service that LegacyPlayers V3 needs:
 
-    Run windows-setup.ps1 first to build the application and configure Nginx.
+      1. MariaDB  – started via the Windows Service Manager.
+      2. Backend  – Backend\target\release\backend.exe, reading .env for
+                    configuration.  Launched as a background process.
+      3. Nginx    – launched from NginxPath, serving on port 80.
+
+    The script waits until Ctrl+C is pressed, then gracefully stops the
+    backend process and sends `nginx -s stop`.
+
+    Run .\windows-setup.ps1 first to build the application.
 
 .PARAMETER NginxPath
-    Installation directory of Nginx for Windows. Default: C:\nginx
+    Directory where Nginx for Windows is installed.  Default: C:\nginx
 
 .PARAMETER MariaDBServiceName
-    Name of the MariaDB Windows service. Default: MariaDB
+    Name of the Windows Service for MariaDB.  Default: MariaDB
+    Common alternatives: MySQL, MariaDB10, MariaDB11
 
 .EXAMPLE
     .\windows-start.ps1
 
 .EXAMPLE
-    .\windows-start.ps1 -NginxPath "C:\tools\nginx" -MariaDBServiceName "MySQL"
+    .\windows-start.ps1 -NginxPath "D:\tools\nginx" -MariaDBServiceName "MySQL"
 #>
 
+[CmdletBinding()]
 param(
-    [string]$NginxPath           = "C:\nginx",
-    [string]$MariaDBServiceName  = "MariaDB"
+    [string]$NginxPath          = "C:\nginx",
+    [string]$MariaDBServiceName = "MariaDB"
 )
 
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-function Write-Step { param([string]$M) Write-Host "`n$M" -ForegroundColor Cyan }
-function Write-Ok   { param([string]$M) Write-Host "  [OK] $M" -ForegroundColor Green  }
-function Write-Warn { param([string]$M) Write-Host "  [!!] $M" -ForegroundColor Yellow }
-function Write-Fail { param([string]$M) Write-Host "  [ERROR] $M" -ForegroundColor Red  }
+# ── Helpers ────────────────────────────────────────────────────────────────
 
-# ---------------------------------------------------------------------------
-# 1. MariaDB
-# ---------------------------------------------------------------------------
+function Write-Step { param([string]$M) Write-Host "`n$M" -ForegroundColor Cyan   }
+function Write-Ok   { param([string]$M) Write-Host "  [OK]   $M" -ForegroundColor Green  }
+function Write-Warn { param([string]$M) Write-Host "  [WARN] $M" -ForegroundColor Yellow }
+function Write-Fail { param([string]$M) Write-Host "  [ERR]  $M" -ForegroundColor Red    }
+
+# ── Step 1 – MariaDB ──────────────────────────────────────────────────────
 
 Write-Step "[1/3] Starting MariaDB..."
 
-$dbService = Get-Service -Name $MariaDBServiceName -ErrorAction SilentlyContinue
-if ($null -eq $dbService) {
-    Write-Warn "Windows service '$MariaDBServiceName' not found."
-    Write-Warn "If MariaDB is installed under a different service name, re-run with:"
-    Write-Warn "  .\windows-start.ps1 -MariaDBServiceName <ServiceName>"
-    Write-Warn "Continuing – assuming MariaDB is already running."
-} elseif ($dbService.Status -ne 'Running') {
-    Start-Service -Name $MariaDBServiceName
-    Write-Ok "MariaDB service started"
-} else {
-    Write-Ok "MariaDB service is already running"
+$dbSvc = Get-Service -Name $MariaDBServiceName -ErrorAction SilentlyContinue
+
+if ($null -eq $dbSvc) {
+    # Try common alternative service names automatically
+    $alternatives = @("MySQL", "MariaDB10", "MariaDB11", "mariadbd")
+    $found = $false
+    foreach ($alt in $alternatives) {
+        $altSvc = Get-Service -Name $alt -ErrorAction SilentlyContinue
+        if ($null -ne $altSvc) {
+            Write-Warn "Service '$MariaDBServiceName' not found; using '$alt' instead."
+            $dbSvc = $altSvc
+            $found = $true
+            break
+        }
+    }
+    if (-not $found) {
+        Write-Warn "No known MariaDB/MySQL Windows service was found."
+        Write-Warn "Assuming MariaDB is already running (e.g. started manually)."
+        Write-Warn "If it is not, re-run with: -MariaDBServiceName <ServiceName>"
+    }
 }
 
-# ---------------------------------------------------------------------------
-# 2. Backend
-# ---------------------------------------------------------------------------
+if ($null -ne $dbSvc) {
+    if ($dbSvc.Status -ne 'Running') {
+        Write-Host "  Starting service '$($dbSvc.Name)'..." -ForegroundColor Gray
+        Start-Service -Name $dbSvc.Name
+        # Wait up to 30 s for the service to reach Running state
+        $dbSvc.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        Write-Ok "MariaDB service '$($dbSvc.Name)' started"
+    } else {
+        Write-Ok "MariaDB service '$($dbSvc.Name)' is already running"
+    }
+}
+
+# ── Step 2 – Backend ──────────────────────────────────────────────────────
 
 Write-Step "[2/3] Starting backend..."
 
 $backendExe = Join-Path $ScriptDir "Backend\target\release\backend.exe"
 if (-not (Test-Path $backendExe)) {
-    Write-Fail "Backend executable not found: $backendExe"
+    Write-Fail "backend.exe not found: $backendExe"
     Write-Fail "Run .\windows-setup.ps1 first to build the backend."
     exit 1
 }
 
-# Load .env variables into the current process environment
+# Load .env into the current process environment so the backend inherits them
 $envFile = Join-Path $ScriptDir ".env"
 if (Test-Path $envFile) {
-    foreach ($line in Get-Content $envFile) {
-        if ($line -match '^\s*([^#=]+)=(.*)$') {
-            [System.Environment]::SetEnvironmentVariable($Matches[1].Trim(), $Matches[2].Trim(), "Process")
+    foreach ($line in Get-Content $envFile -Encoding UTF8) {
+        if ($line -match '^\s*([^#=\s][^=]*)=(.*)$') {
+            $envKey   = $Matches[1].Trim()
+            $envValue = $Matches[2].Trim()
+            [System.Environment]::SetEnvironmentVariable($envKey, $envValue, "Process")
         }
     }
     Write-Ok ".env loaded"
+} else {
+    Write-Warn ".env not found – backend will use its compiled-in defaults."
+    Write-Warn "Run .\windows-setup.ps1 to generate the .env file."
 }
 
-# Start the backend as a background job so this script keeps running
-$backendJob = Start-Job -ScriptBlock {
-    param($exe, $dir, $envFile)
-    # Re-apply environment variables inside the job
-    if (Test-Path $envFile) {
-        foreach ($line in Get-Content $envFile) {
-            if ($line -match '^\s*([^#=]+)=(.*)$') {
-                [System.Environment]::SetEnvironmentVariable($Matches[1].Trim(), $Matches[2].Trim(), "Process")
-            }
-        }
-    }
-    Set-Location $dir
-    & $exe
-} -ArgumentList $backendExe, $ScriptDir, $envFile
+# Launch backend as a child process; capture the Process object so we can
+# stop it cleanly on exit.
+$backendPsi                       = New-Object System.Diagnostics.ProcessStartInfo
+$backendPsi.FileName              = $backendExe
+$backendPsi.WorkingDirectory      = Join-Path $ScriptDir "Backend"
+$backendPsi.UseShellExecute       = $false
+$backendPsi.RedirectStandardOutput = $false
+$backendPsi.RedirectStandardError  = $false
+$backendPsi.CreateNoWindow        = $false
 
-Write-Ok "Backend started (Job ID: $($backendJob.Id))"
+$backendProcess = [System.Diagnostics.Process]::Start($backendPsi)
 
-# ---------------------------------------------------------------------------
-# 3. Nginx
-# ---------------------------------------------------------------------------
+if ($null -eq $backendProcess -or $backendProcess.HasExited) {
+    Write-Fail "Failed to launch backend.exe"
+    exit 1
+}
+
+Write-Ok "Backend started (PID $($backendProcess.Id))"
+
+# ── Step 3 – Nginx ────────────────────────────────────────────────────────
 
 Write-Step "[3/3] Starting Nginx..."
 
 $nginxExe = Join-Path $NginxPath "nginx.exe"
 if (-not (Test-Path $nginxExe)) {
     Write-Fail "nginx.exe not found at: $nginxExe"
-    Write-Fail "Download from https://nginx.org/en/download.html and extract to $NginxPath"
+    Write-Fail "Download Nginx for Windows from https://nginx.org/en/download.html"
+    Write-Fail "and extract so that nginx.exe is at: $nginxExe"
+    # Kill backend before exiting
+    if (-not $backendProcess.HasExited) { $backendProcess.Kill() }
     exit 1
 }
 
-# Stop any running nginx instance first
-$existing = Get-Process -Name "nginx" -ErrorAction SilentlyContinue
-if ($existing) {
+# Stop any previous nginx instance that may still be holding port 80
+$existingNginx = Get-Process -Name "nginx" -ErrorAction SilentlyContinue
+if ($existingNginx) {
     Write-Warn "Stopping existing nginx processes..."
-    $existing | Stop-Process -Force
-    Start-Sleep -Seconds 1
+    & $nginxExe -p $NginxPath -s stop 2>$null
+    Start-Sleep -Seconds 2
+    # Force-kill any survivors
+    Get-Process -Name "nginx" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
-Push-Location $NginxPath
-try {
-    Start-Process -FilePath $nginxExe -WorkingDirectory $NginxPath -WindowStyle Hidden
-    Write-Ok "Nginx started from $NginxPath"
-} finally {
-    Pop-Location
+# Validate the config before starting
+& $nginxExe -p $NginxPath -t
+if ($LASTEXITCODE -ne 0) {
+    Write-Fail "nginx -t reported configuration errors (see above)."
+    Write-Fail "Check: $NginxPath\conf\nginx.conf"
+    if (-not $backendProcess.HasExited) { $backendProcess.Kill() }
+    exit 1
 }
 
-# ---------------------------------------------------------------------------
-# Running
-# ---------------------------------------------------------------------------
+# Start nginx as a background process (nginx daemonises itself on Windows)
+$nginxPsi                  = New-Object System.Diagnostics.ProcessStartInfo
+$nginxPsi.FileName         = $nginxExe
+$nginxPsi.Arguments        = "-p `"$NginxPath`""
+$nginxPsi.WorkingDirectory = $NginxPath
+$nginxPsi.UseShellExecute  = $false
+$nginxPsi.CreateNoWindow   = $true
 
-Write-Host "`n============================================================" -ForegroundColor Cyan
+$nginxProcess = [System.Diagnostics.Process]::Start($nginxPsi)
+Start-Sleep -Seconds 1  # Give nginx a moment to bind port 80
+
+# Verify nginx is still running (it daemonises, so the launcher PID may exit)
+$nginxRunning = [bool](Get-Process -Name "nginx" -ErrorAction SilentlyContinue)
+if (-not $nginxRunning) {
+    Write-Fail "nginx failed to start.  Check $NginxPath\logs\error.log for details."
+    if (-not $backendProcess.HasExited) { $backendProcess.Kill() }
+    exit 1
+}
+
+Write-Ok "Nginx started (serving on http://localhost)"
+
+# ── Running ───────────────────────────────────────────────────────────────
+
+Write-Host ""
+Write-Host "════════════════════════════════════════════════════════════" -ForegroundColor Cyan
 Write-Host " LegacyPlayers V3 is running!" -ForegroundColor Green
-Write-Host " Open http://localhost in your browser." -ForegroundColor White
-Write-Host "`n Press Ctrl+C to stop the backend and Nginx." -ForegroundColor Gray
-Write-Host "============================================================`n"  -ForegroundColor Cyan
+Write-Host " Open: http://localhost" -ForegroundColor White
+Write-Host ""
+Write-Host " Press Ctrl+C to stop the backend and Nginx." -ForegroundColor Gray
+Write-Host "════════════════════════════════════════════════════════════" -ForegroundColor Cyan
+Write-Host ""
 
-# Wait for Ctrl+C; then clean up
+# ── Cleanup on Ctrl+C ─────────────────────────────────────────────────────
+
 try {
-    Wait-Job $backendJob | Out-Null
+    # Keep the script alive; Wait-Process blocks until the backend exits
+    # (or the user presses Ctrl+C)
+    $backendProcess.WaitForExit()
 } finally {
     Write-Host "`nStopping services..." -ForegroundColor Yellow
 
-    # Stop backend job
-    Stop-Job  $backendJob -ErrorAction SilentlyContinue
-    Remove-Job $backendJob -Force -ErrorAction SilentlyContinue
-    Write-Host "  Backend stopped." -ForegroundColor Gray
+    # Stop backend
+    if ($null -ne $backendProcess -and -not $backendProcess.HasExited) {
+        $backendProcess.Kill()
+        $backendProcess.WaitForExit(5000) | Out-Null
+        Write-Host "  Backend stopped." -ForegroundColor Gray
+    }
 
-    # Stop nginx
-    $nginxExe = Join-Path $NginxPath "nginx.exe"
+    # Stop nginx gracefully
     if (Test-Path $nginxExe) {
-        & $nginxExe -s stop 2>$null
+        & $nginxExe -p $NginxPath -s stop 2>$null
         Write-Host "  Nginx stopped." -ForegroundColor Gray
     }
 }
